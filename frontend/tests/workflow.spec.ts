@@ -162,3 +162,51 @@ test('Contacted checkbox drag checks and unchecks records in one undoable save',
     await page.getByRole('button', {name:'Undo', exact:true}).click()
     await expect(page.locator('footer')).toContainText('3 contacted')
 })
+
+test('reviews and schedules Gmail drafts for selected rows', async ({ page }) => {
+    let scheduled: any = null
+    let connected = false
+    await page.route('**/api/mail/credentials', async route => {
+        if (route.request().method() === 'POST') {
+            expect(route.request().postDataJSON()).toEqual({
+                account: 'sender@example.com', appPassword: 'abcd efgh ijkl mnop',
+            })
+            connected = true
+        }
+        await route.fulfill({ json: connected ? [{ account: 'sender@example.com', expiresAt: Date.now() / 1000 + 86400 }] : [] })
+    })
+    await page.route('**/api/mail/schedule', async route => {
+        scheduled = route.request().postDataJSON()
+        await route.fulfill({ json: { count: scheduled.drafts.length, batch: scheduled.requestId } })
+    })
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Import', exact: true }).click()
+    const url = 'https://mail.google.com/mail/?view=cm&to=recipient%40example.com&su=Scheduled%20subject&body=Review%20this%20message'
+    const other = 'https://mail.google.com/mail/?view=cm&to=excluded%40example.com&su=Excluded&body=No'
+    await page.locator('input[type=file]').setInputFiles({
+        name: 'schedule-fixture.csv', mimeType: 'text/csv',
+        buffer: Buffer.from('Company,Gmail\nSelected,' + url + '\nExcluded,' + other),
+    })
+    await page.getByRole('button', { name: 'Import selected sheets' }).click()
+    await expect(page.getByRole('heading', { name: 'schedule-fixture' })).toBeVisible()
+    await page.locator('td[data-check]').first().click()
+    await page.getByRole('button', { name: 'Open Links' }).click()
+    await page.getByLabel('Link type').selectOption('gmail')
+    await page.getByRole('button', { name: 'Schedule emails', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Schedule selected Gmail emails' })).toBeVisible()
+    await expect(page.getByText('recipient@example.com', { exact: true })).toBeVisible()
+    await expect(page.getByText('excluded@example.com', { exact: true })).toHaveCount(0)
+    await page.getByLabel('Gmail sign-in address').fill('sender@example.com')
+    await page.getByLabel('Send from address').fill('alias@example.com')
+    await page.getByLabel('Google app password').fill('abcd efgh ijkl mnop')
+    await page.getByRole('button', { name: 'Connect for 24 hours' }).click()
+    await expect(page.getByText(/Connected until/)).toBeVisible()
+    await page.getByLabel(/I approve sending these exact emails/).check()
+    await page.getByRole('button', { name: 'Schedule 1 email' }).click()
+    await expect(page.getByText('1 email scheduled')).toBeVisible()
+    expect(scheduled.sender).toBe('alias@example.com')
+    expect(scheduled.drafts).toHaveLength(1)
+    expect(scheduled.drafts[0].to).toEqual(['recipient@example.com'])
+    await page.getByRole('button', { name: 'Scheduled emails', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Scheduled emails' })).toBeVisible()
+})

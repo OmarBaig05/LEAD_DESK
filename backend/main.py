@@ -6,18 +6,35 @@ import time
 import webbrowser
 from pathlib import Path
 from copy import deepcopy
-from contextlib import contextmanager, closing
+from contextlib import asynccontextmanager, contextmanager, closing
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 from .data_service import *
 from .operations import *
+from .mail_scheduler import CredentialStore, MailQueue, draft_message, parse_due, ensure_background_task
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('LEADDESK_DATA', str(ROOT / 'data')))
 DATA.mkdir(parents=True, exist_ok=True)
 DB = DATA / 'leaddesk.sqlite3'
 LOCK = threading.RLock()
-app = FastAPI(title='LeadDesk')
+def resume_mail_delivery():
+    try:
+        queue = MailQueue(DATA)
+        if queue.has_pending() or (queue.credentials.path.exists() and queue.credentials.status()):
+            ensure_background_task(DATA)
+    except (OSError, ValueError, sqlite3.Error):
+        # The queue remains persisted. Connecting an account again retries registration.
+        pass
+
+
+@asynccontextmanager
+async def lifespan(app):
+    threading.Thread(target=resume_mail_delivery, daemon=True).start()
+    yield
+
+
+app = FastAPI(title='LeadDesk', lifespan=lifespan)
 
 @contextmanager
 def connect():
@@ -289,6 +306,117 @@ def job_action(id: str, action: str):
         j['running'] = True
         threading.Thread(target=launch_batch, args=(j,), daemon=True).start()
     return job_status(j)
+
+def mail_row(item):
+    try:
+        dataset = get(item['dataset'])
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return None, None
+        raise
+    row = next((r for r in dataset['rows'] if r['id'] == item['row_id']), None)
+    return dataset, row
+
+
+def check_mail_row(item):
+    with LOCK:
+        dataset, row = mail_row(item)
+        if row is None:
+            return 'The original dataset or row no longer exists.'
+        tracking = row['tracking']
+        if item['exclude_contacted'] and (tracking['contacted'] or
+                str(tracking.get('status', '')).casefold() == 'contacted'):
+            if not MailQueue(DATA).sent_in_batch(item):
+                return 'This row was marked contacted after scheduling.'
+    return ''
+
+
+def mark_mail_sent(item):
+    for _ in range(3):
+        with LOCK:
+            dataset, row = mail_row(item)
+            if row is None:
+                return
+            tracking = row['tracking']
+            tracking['contacted'] = True
+            tracking['lastContacted'] = now()[:10]
+            if tracking.get('status') in ('Not contacted', 'Draft opened'):
+                tracking['status'] = 'Contacted'
+            try:
+                save(dataset, dataset['revision'], False)
+                return
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+    raise ValueError('Could not update tracking after sending.')
+
+
+@app.get('/api/mail/credentials')
+def mail_credentials():
+    return CredentialStore(DATA).status()
+
+
+@app.post('/api/mail/credentials')
+def connect_mail(q: dict):
+    ensure_background_task(DATA)
+    return CredentialStore(DATA).save(q['account'], q['appPassword'])
+
+
+@app.delete('/api/mail/credentials')
+def disconnect_mail(q: dict):
+    CredentialStore(DATA).remove(q['account'])
+    return {'ok': True}
+
+
+@app.post('/api/mail/preview')
+def preview_mail(q: dict):
+    plan = link_plan({**q, 'kind': 'gmail'})
+    drafts = []
+    for link in plan['links']:
+        try:
+            drafts.append(draft_message(link))
+        except ValueError:
+            plan['counts']['invalid'] += 1
+            plan['counts']['valid'] -= 1
+    return {'drafts': drafts, 'counts': plan['counts']}
+
+
+@app.post('/api/mail/schedule')
+def schedule_mail(q: dict):
+    if q.get('confirm') is not True:
+        raise ValueError('Confirm the scheduled messages before sending.')
+    due = parse_due(q['due'])
+    delivery_mode = ensure_background_task(DATA)
+    with LOCK:
+        dataset = get(q['dataset'])
+        plan = preview_mail(q)
+        if plan['drafts'] != q.get('drafts'):
+            raise ValueError('The selected Gmail drafts changed. Preview the messages again.')
+        result = MailQueue(DATA).schedule(
+            dataset, q['account'], q['sender'], due, plan['drafts'],
+            q['requestId'], bool(q.get('excludeContacted', True)),
+        )
+        return {**result, 'deliveryMode': delivery_mode}
+
+
+@app.get('/api/mail/queue')
+def list_mail():
+    return MailQueue(DATA).list()
+
+
+@app.post('/api/mail/queue/{batch}/cancel')
+def cancel_mail(batch: str):
+    return MailQueue(DATA).cancel(batch)
+
+
+@app.post('/api/mail/queue/{batch}/reschedule')
+def reschedule_mail(batch: str, q: dict):
+    if q.get('confirm') is not True:
+        raise ValueError('Confirm the new scheduled time.')
+    due = parse_due(q['due'])
+    ensure_background_task(DATA)
+    return MailQueue(DATA).reschedule(batch, due)
+
 
 @app.post('/api/gmail/parse')
 def parse(q: dict):

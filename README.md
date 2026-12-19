@@ -24,9 +24,20 @@ From the project directory, run `python -m uvicorn backend.main:app --host 127.0
 - Use the data tools menu to generate draft URLs from existing fields, map outreach statuses, clean data and detect duplicate keys. Export CSV or XLSX from the toolbar. For very long links or multiple links per cell, use CSV.
 - Use Ctrl+F for search, Ctrl+A to select filtered records, Ctrl+C to copy, Ctrl+Z to undo, Escape to dismiss dialogs, and Delete to clear an active cell after confirmation.
 
+## Schedule Gmail emails
+
+1. Enable 2-Step Verification on your Google account and create a Google app password at https://myaccount.google.com/apppasswords.
+2. Filter your dataset and select the rows to email. Open **Open Links**, choose the Gmail link type, and select **Schedule emails**.
+3. Connect the Gmail sign-in address with your app password. Enter the From address (the Gmail account or a verified Gmail Send mail as alias), review the recipients, subjects and bodies, and choose the send date and time in your local time zone.
+4. Confirm the reviewed batch. Use **Scheduled emails** in the top bar to inspect, cancel, reconnect accounts, or reschedule blocked messages.
+
+LeadDesk registers a windowless Windows Task Scheduler task which checks the persistent queue every minute. If Task Scheduler is unavailable, it starts an independent windowless background worker that remains active after LeadDesk closes. With the fallback, reopen LeadDesk after restarting Windows to resume delivery. Both modes work when your computer is running, connected to the internet, and your Windows user is signed in. If Windows misses the time, pending messages are processed on the next available run while credentials are valid. Gmail's SMTP service submits each message at delivery time.
+
+The app password and account are encrypted with Windows DPAPI and stored under `data/`. LeadDesk removes credentials 24 hours after connection. A batch scheduled beyond that time requires a renewed connection before delivery. The app password itself remains managed by Google, where it can also be revoked. If credentials are expired or Gmail is unavailable, messages are blocked and can be explicitly rescheduled. Interrupted or partial sends are marked for review to avoid duplicate delivery.
+
 ## Security
 
-The backend binds to the loopback interface; state-changing requests require the local application header and reject foreign origins. Link launch resolves stored destinations and validates schemes. Spreadsheet formulas are retained as data, not evaluated. No accounts, analytics or external API calls.
+The backend binds to the loopback interface; state-changing requests require the local application header and reject foreign origins. Link launch resolves stored destinations and validates schemes. Spreadsheet formulas are retained as data, not evaluated. There are no analytics. Scheduled sending connects to Gmail over TLS only after you configure a Gmail account. The queue and encrypted credentials remain in the ignored local data directory, separate from dataset backups.
 
 The Git ignore rules allowlist source files, dependency manifests, tests, documentation, and startup scripts. Local databases, spreadsheets, settings, credentials, and generated files are excluded. Review new files and the staged diff before committing, and extend the allowlist deliberately when adding source directories.
 

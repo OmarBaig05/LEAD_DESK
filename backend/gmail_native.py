@@ -15,6 +15,8 @@ NATIVE_LOCK = threading.Lock()
 SESSION_LOCK = threading.RLock()
 LOGIN_PROCESS = None
 ROOT = Path(__file__).resolve().parent.parent
+RETRY_DELAY_SECONDS = 5
+MAX_REGISTRATION_ATTEMPTS = 3
 
 
 class GmailSession:
@@ -141,69 +143,136 @@ def send_command(process, command):
         raise ValueError('The Gmail browser process stopped. Check Gmail Scheduled before retrying.') from None
 
 
-def register_batch(data_dir, batch, profile, account, sender, due, timezone, check_row):
-    """Submit reviewed messages to Gmail, one at a time with durable status changes."""
+def close_browser(process):
+    if process is None:
+        return
+    try:
+        process.stdin.close()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def start_browser(profile, account, sender, due, timezone):
+    node = shutil.which('node')
+    if node is None:
+        raise ValueError('Install Node.js and run setup.bat before using native scheduling.')
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    detail = 'Could not open Gmail. Sign in and close the login window.'
+    for attempt in range(MAX_REGISTRATION_ATTEMPTS):
+        process = None
+        retryable = True
+        try:
+            process = subprocess.Popen(
+                [node, str(ROOT / 'frontend' / 'native-gmail.mjs')],
+                cwd=ROOT / 'frontend', stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, encoding='utf-8', text=True, bufsize=1, creationflags=flags,
+            )
+            result = send_command(process, {
+                'action': 'init', 'profile': str(profile), 'account': account,
+                'sender': sender, 'due': due, 'timezone': timezone,
+            })
+            if result.get('status') == 'ready':
+                return process
+            detail = result.get('detail') or detail
+            retryable = result.get('retryable') is not False
+        except (OSError, ValueError) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else 'Could not start the Gmail browser process.'
+        close_browser(process)
+        if not retryable:
+            break
+        if attempt + 1 < MAX_REGISTRATION_ATTEMPTS:
+            time.sleep(RETRY_DELAY_SECONDS)
+    raise ValueError(detail)
+
+
+def register_batch(data_dir, batch, profile, account, sender, due, timezone, check_row, mark_registered):
+    """Submit approved messages, retrying only confirmed pre-submission failures."""
     queue = MailQueue(data_dir)
     process = None
+    current_id = None
     try:
-        node = shutil.which('node')
-        if node is None:
-            raise ValueError('Install Node.js and run setup.bat before using native scheduling.')
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        process = subprocess.Popen(
-            [node, str(ROOT / 'frontend' / 'native-gmail.mjs')],
-            cwd=ROOT / 'frontend', stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, encoding='utf-8', text=True, bufsize=1, creationflags=flags,
-        )
-        result = send_command(process, {
-            'action': 'init', 'profile': str(profile), 'account': account,
-            'sender': sender, 'due': due, 'timezone': timezone,
-        })
-        if result.get('status') != 'ready':
-            raise ValueError(result.get('detail') or 'Could not open Gmail. Sign in and close the login window.')
         for item in queue.native_pending(batch):
-            if not queue.native_claim(item['id']):
-                continue
-            try:
-                reason = check_row(item)
-            except Exception:
-                queue.native_finish(item['id'], 'gmail-failed', 'Could not read the source row.')
-                continue
-            if reason:
-                queue.native_finish(item['id'], 'gmail-failed', reason)
-                continue
-            try:
-                result = send_command(process, {'action': 'schedule', 'draft': json.loads(item['draft'])})
-            except ValueError as exc:
-                queue.native_finish(item['id'], 'gmail-uncertain', str(exc))
-                queue.native_stop(batch, 'Stopped before registering this email. Review Gmail Scheduled.')
-                break
-            state = result.get('status')
-            status = {
-                'scheduled': 'gmail-scheduled', 'failed': 'gmail-failed',
-                'uncertain': 'gmail-uncertain',
-            }.get(state, 'gmail-uncertain')
-            queue.native_finish(item['id'], status, result.get('detail', ''))
-            if status != 'gmail-scheduled':
-                queue.native_stop(batch, 'Stopped before registering this email. Review the previous result in Gmail.')
-                break
-    except (OSError, ValueError) as exc:
-        try:
-            queue.native_stop(batch, str(exc) if isinstance(exc, ValueError) else 'Could not start the Gmail browser process.')
-        except Exception:
-            pass
+            for attempt in range(1, MAX_REGISTRATION_ATTEMPTS + 1):
+                if not queue.native_claim(item['id']):
+                    break
+                current_id = item['id']
+                if item['due'] <= time.time():
+                    queue.native_finish(item['id'], 'gmail-failed', 'The selected send time has passed.')
+                    queue.native_stop(batch, 'The selected send time has passed.')
+                    return
+                try:
+                    reason = check_row(item)
+                except Exception:
+                    result = {'status': 'failed', 'detail': 'Could not read the source row.'}
+                else:
+                    if reason:
+                        queue.native_finish(item['id'], 'gmail-skipped', reason)
+                        break
+                    if process is None:
+                        try:
+                            process = start_browser(profile, account, sender, due, timezone)
+                        except ValueError as exc:
+                            queue.native_finish(item['id'], 'gmail-failed', str(exc))
+                            queue.native_stop(batch, str(exc))
+                            return
+                    try:
+                        result = send_command(process, {'action': 'schedule', 'draft': json.loads(item['draft'])})
+                    except ValueError as exc:
+                        queue.native_finish(item['id'], 'gmail-uncertain', str(exc))
+                        close_browser(process)
+                        process = None
+                        time.sleep(RETRY_DELAY_SECONDS)
+                        break
+
+                state = result.get('status')
+                detail = result.get('detail') or ''
+                if state == 'scheduled':
+                    queue.native_finish(item['id'], 'gmail-scheduled', detail)
+                    try:
+                        mark_registered(item)
+                        queue.mark_native_contact_synced(item['id'])
+                    except Exception:
+                        # Gmail registration succeeded. Reconcile the local checkbox on startup.
+                        pass
+                    break
+                if state != 'failed':
+                    # The final Gmail action may have succeeded. Other approved
+                    # messages can continue without submitting this one again.
+                    queue.native_finish(item['id'], 'gmail-uncertain',
+                                        detail or 'Check Gmail Scheduled before retrying.')
+                    time.sleep(RETRY_DELAY_SECONDS)
+                    break
+                if result.get('restart'):
+                    close_browser(process)
+                    process = None
+                if result.get('retryable') is False or attempt >= MAX_REGISTRATION_ATTEMPTS:
+                    if attempt >= MAX_REGISTRATION_ATTEMPTS:
+                        detail = f'Stopped after {attempt} attempts. {detail}'
+                    queue.native_finish(item['id'], 'gmail-failed', detail)
+                    break
+                if not queue.native_retry_wait(
+                    item['id'], f'Retrying in {RETRY_DELAY_SECONDS}s (attempt {attempt + 1}/{MAX_REGISTRATION_ATTEMPTS}). {detail}'
+                ):
+                    break
+                time.sleep(RETRY_DELAY_SECONDS)
+    except Exception:
+        # Preserve the uncertain state if an unexpected interruption occurred
+        # after claiming a message; remaining pre-submission rows can be retried.
+        if current_id:
+            queue.native_finish(current_id, 'gmail-uncertain',
+                                'Registration worker interrupted. Check Gmail Scheduled before retrying.')
+        queue.native_stop(batch, 'Registration worker interrupted before submitting this email.')
     finally:
         try:
-            if process:
-                try:
-                    process.stdin.close()
-                    process.wait(timeout=15)
-                except (OSError, subprocess.TimeoutExpired):
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
+            close_browser(process)
         finally:
             NATIVE_LOCK.release()

@@ -33,7 +33,11 @@ For delivery even when your computer is off, select **Gmail Scheduled folder** a
 3. Enter the From address (the account or an already verified Gmail alias), select the date and time in your local time zone, and review and confirm the exact messages.
 4. Keep LeadDesk running until the registration progress reports **Scheduled in Gmail**. Gmail handles delivery afterwards, and registered messages appear in its Scheduled folder. Cancel or change registered messages inside Gmail.
 
-Gmail permits up to 100 scheduled messages at a time. LeadDesk uses Chrome's web interface, so a changed or unavailable Gmail control stops registration for review. The isolated Chrome profile stays under ignored local data; LeadDesk replaces expired profiles when starting a fresh session. Native registration does not mark a row contacted, because Gmail has not yet delivered the message.
+A confirmed pre-submission registration failure retries after five seconds, up to three attempts per message. Subsequent messages continue after a stopped or uncertain registration. In Scheduled emails, use **Retry stopped registrations** to retry an existing batch's eligible stopped messages and confirm their send time. Already confirmed and uncertain messages are excluded from retries.
+
+Gmail permits up to 100 scheduled messages at a time. LeadDesk uses Chrome's web interface, so a changed or unavailable Gmail control stops registration for review. The isolated Chrome profile stays under ignored local data; LeadDesk replaces expired profiles when starting a fresh session. The scheduling review lists matching queued emails by recipient, subject, status, and send time. Remove matches from the current batch to continue with the remaining messages, or resolve each matching record directly. For Gmail-registered messages, first cancel them in Gmail Scheduled, then confirm the cancellation in LeadDesk. For uncertain results, verify Gmail Scheduled or Sent and record the result before another attempt.
+
+A confirmed Gmail registration automatically checks the source row?s Contacted checkbox. Gmail?s actual delivery time and the last-contact date remain separate.
 
 ### Local background delivery
 

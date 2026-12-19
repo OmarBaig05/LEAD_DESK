@@ -16,3 +16,10 @@
 .mail-draft pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .mail-connection a{color:var(--accent)}
 @media(max-width:700px){.mail-layout{grid-template-columns:1fr}}
+
+.mail-conflicts{display:grid;gap:7px;margin:8px 0;padding:10px;border:1px solid var(--border);border-radius:5px;background:var(--surface);overflow-wrap:anywhere}
+.mail-conflict{padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:4px}
+.mail-match{margin:7px 0;padding:7px;border-left:2px solid var(--accent);background:var(--surface)}
+.mail-item-actions button,.mail-item-actions .button{white-space:normal;text-align:left}
+.mail-item-control{white-space:normal;overflow-wrap:anywhere;padding:4px 0}
+.mail-item-control summary{cursor:pointer;color:var(--accent)}

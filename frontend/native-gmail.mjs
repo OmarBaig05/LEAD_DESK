@@ -6,7 +6,12 @@ const TIMEOUT = 15_000;
 const EMAIL = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const emails = value => (value?.match(EMAIL) || []).map(address => address.toLowerCase());
 
-class GmailUiError extends Error {}
+class GmailUiError extends Error {
+    constructor(message, retryable = true) {
+        super(message);
+        this.retryable = retryable;
+    }
+}
 
 async function visible(candidates, description, timeout = TIMEOUT) {
     const deadline = Date.now() + timeout;
@@ -34,7 +39,7 @@ async function optional(candidates) {
 
 async function verifyAccount(page, account) {
     if (new URL(page.url()).hostname !== 'mail.google.com') {
-        throw new GmailUiError('Sign into the isolated Gmail window and close that window before scheduling.');
+        throw new GmailUiError('Sign into the isolated Gmail window and close that window before scheduling.', false);
     }
     const avatar = await visible([
         page.locator('[aria-label^="Google Account:"]'),
@@ -43,7 +48,7 @@ async function verifyAccount(page, account) {
     ], 'account indicator');
     const label = (await avatar.getAttribute('aria-label') || '') + ' ' + (await avatar.getAttribute('title') || '');
     if (!emails(label).includes(account.toLowerCase())) {
-        throw new GmailUiError('Gmail is signed into a different account. Return to the sign-in window and select the requested address.');
+        throw new GmailUiError('Gmail is signed into a different account. Return to the sign-in window and select the requested address.', false);
     }
 }
 
@@ -238,7 +243,7 @@ async function scheduleControls(page, compose, due, timezone) {
             const requested = new Intl.DateTimeFormat('en-US', { timeZone: timezone, timeZoneName: 'shortOffset' })
                 .formatToParts(new Date(due)).find(part => part.type === 'timeZoneName')?.value || '';
             if (toMinutes(shownOffset) !== toMinutes(requested.match(offsetPattern))) {
-                throw new GmailUiError('Gmail shows a different scheduling time zone. Review your Gmail time zone and retry.');
+                throw new GmailUiError('Gmail shows a different scheduling time zone. Review your Gmail time zone and retry.', false);
             }
         }
     }
@@ -249,29 +254,43 @@ async function scheduleControls(page, compose, due, timezone) {
     ], 'Pick date & time');
     await pick.click();
 
+    // Gmail animates from the preset menu into a different dialog. Do not
+    // mistake the outgoing preset menu's Pick date & time item for its title.
     const dialog = await visible([
-        page.getByRole('dialog', { name: /pick date/i }),
-        page.getByRole('dialog').filter({ has: page.getByText('Pick date & time', { exact: true }) }),
-        page.getByRole('dialog').filter({ has: page.locator('input[aria-label="Date"],input[type=date]') }),
+        page.getByRole('dialog', { name: 'Pick date & time', exact: true }),
+        page.getByRole('dialog').filter({
+            has: page.locator('input#c8,input[aria-label="Date"],input[type=date]'),
+        }),
     ], 'custom scheduling dialog');
-    let dateInput = await optional([
-        dialog.getByLabel('Date', { exact: true }),
-        dialog.locator('input[aria-label*="date" i],input[type=date],input[placeholder*="date" i]'),
-    ]);
-    let timeInput = await optional([
-        dialog.getByLabel('Time', { exact: true }),
-        dialog.locator('input[aria-label*="time" i],input[type=time],input[placeholder*="time" i]'),
-    ]);
-    if (!dateInput || !timeInput) {
-        const fields = dialog.locator('input[type="text"],input:not([type]),input[type=date],input[type=time]').filter({ visible: true });
-        if (await fields.count() === 2) {
-            for (const field of await fields.all()) {
-                const value = await field.inputValue();
-                if (!dateInput && normalizeDate(value) && !normalizeTime(value)) dateInput = field;
-                if (!timeInput && normalizeTime(value)) timeInput = field;
+
+    let dateInput, timeInput;
+    const deadline = Date.now() + TIMEOUT;
+    do {
+        dateInput = await optional([
+            dialog.locator('input#c8'),
+            dialog.getByRole('textbox', { name: 'Date', exact: true }),
+            dialog.getByLabel('Date', { exact: true }),
+            dialog.locator('input[aria-label="Date" i],input[type=date],input[placeholder*="date" i]'),
+        ]);
+        timeInput = await optional([
+            dialog.locator('input#c9'),
+            dialog.getByRole('textbox', { name: 'Time', exact: true }),
+            dialog.getByLabel('Time', { exact: true }),
+            dialog.locator('input[aria-label="Time" i],input[type=time],input[placeholder*="time" i]'),
+        ]);
+        if (!dateInput || !timeInput) {
+            const fields = dialog.locator('input[type="text"],input:not([type]),input[type=date],input[type=time]').filter({ visible: true });
+            if (await fields.count() === 2) {
+                for (const field of await fields.all()) {
+                    const value = await field.inputValue();
+                    if (!dateInput && normalizeDate(value) && !normalizeTime(value)) dateInput = field;
+                    if (!timeInput && normalizeTime(value)) timeInput = field;
+                }
             }
         }
-    }
+        if (dateInput && timeInput) break;
+        await new Promise(resolve => setTimeout(resolve, 150));
+    } while (Date.now() < deadline);
     if (!dateInput || !timeInput) throw new GmailUiError('Could not safely identify the Gmail date and time fields.');
     const expected = dateParts(due, timezone);
     const type = await dateInput.getAttribute('type');
@@ -321,17 +340,40 @@ async function readBody(body) {
     });
 }
 
+async function discardIncompleteAttempt(page, compose) {
+    if (!compose) return;
+    try {
+        const custom = page.getByRole('dialog', { name: 'Pick date & time', exact: true }).filter({ visible: true });
+        if (await custom.count() === 1) {
+            await custom.getByRole('button', { name: 'Cancel', exact: true }).click({ timeout: 1500 });
+        }
+        const presets = page.getByRole('dialog', { name: 'Schedule send', exact: true }).filter({ visible: true });
+        if (await presets.count() === 1) {
+            await presets.getByRole('button', { name: 'Close dialog', exact: true }).click({ timeout: 1500 });
+        }
+        // Only discard the compose window created by this attempt. Never discard
+        // a draft after the final schedule action may have been submitted.
+        if (await compose.count() === 1 && await compose.isVisible()) {
+            const discard = compose.getByRole('button', { name: /^Discard draft/ }).filter({ visible: true });
+            if (await discard.count() === 1) await discard.click({ timeout: 1500 });
+        }
+    } catch {
+        // The attempt's browser tab is closed by the caller even if Gmail changed.
+    }
+}
+
 export async function registerDraft(page, draft, config) {
     let submitted = false;
+    let compose;
     try {
-        if (Date.parse(config.due) <= Date.now()) throw new GmailUiError('The selected send time has passed.');
+        if (Date.parse(config.due) <= Date.now()) throw new GmailUiError('The selected send time has passed.', false);
         await verifyAccount(page, config.account);
         const composeButton = await visible([
             page.getByRole('button', { name: 'Compose', exact: true }),
             page.locator('[role="button"][gh="cm"]'),
         ], 'Compose button');
         await composeButton.click();
-        const compose = await visible([
+        compose = await visible([
             page.getByRole('dialog').filter({ has: page.locator('input[name="subjectbox"]') }),
         ], 'new compose window');
         await chooseSender(page, compose, config.account, config.sender);
@@ -353,7 +395,7 @@ export async function registerDraft(page, draft, config) {
             throw new GmailUiError('Gmail did not retain the exact reviewed message.');
         }
         const { confirm, toast } = await scheduleControls(page, compose, config.due, config.timezone);
-        if (Date.parse(config.due) <= Date.now()) throw new GmailUiError('The selected send time has passed.');
+        if (Date.parse(config.due) <= Date.now()) throw new GmailUiError('The selected send time has passed.', false);
         submitted = true;
         await confirm.click();
         await toast.first().waitFor({ state: 'visible', timeout: TIMEOUT });
@@ -361,8 +403,10 @@ export async function registerDraft(page, draft, config) {
         return { status: 'scheduled', detail: 'Gmail confirmed Schedule send.' };
     } catch (err) {
         if (submitted) return { status: 'uncertain', detail: 'Gmail did not confirm registration. Check Gmail Scheduled before retrying.' };
+        await discardIncompleteAttempt(page, compose);
         return {
             status: 'failed',
+            retryable: err instanceof GmailUiError ? err.retryable : true,
             detail: err instanceof GmailUiError ? err.message :
                 'Could not complete Gmail registration. Check the Gmail browser, including any unscheduled draft.',
         };
@@ -371,7 +415,7 @@ export async function registerDraft(page, draft, config) {
 
 async function main() {
     const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-    let context, page, config;
+    let context, page, config, inboxUrl;
     const reply = result => process.stdout.write(JSON.stringify(result) + '\n');
     try {
         for await (const line of input) {
@@ -389,17 +433,34 @@ async function main() {
                     const url = new URL('https://mail.google.com/mail/');
                     url.searchParams.set('authuser', config.account);
                     url.searchParams.set('hl', 'en');
-                    await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+                    inboxUrl = url.href;
+                    await page.goto(inboxUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
                     await verifyAccount(page, config.account);
                     reply({ status: 'ready' });
                 } else if (command.action === 'schedule' && page) {
-                    reply(await registerDraft(page, command.draft, config));
+                    // A fresh tab for every attempt prevents a stopped compose or
+                    // lingering confirmation toast from blocking subsequent rows.
+                    let attemptPage;
+                    let result;
+                    try {
+                        attemptPage = await context.newPage();
+                        attemptPage.setDefaultTimeout(TIMEOUT);
+                        await attemptPage.goto(inboxUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+                        result = await registerDraft(attemptPage, command.draft, config);
+                    } catch {
+                        result = { status: 'failed', retryable: true, restart: true,
+                            detail: 'Could not open a fresh Gmail browser tab.' };
+                    } finally {
+                        await attemptPage?.close().catch(() => {});
+                    }
+                    reply(result);
                 } else {
                     reply({ status: 'failed', detail: 'The Gmail browser session is unavailable.' });
                 }
             } catch (err) {
                 reply({
                     status: 'failed',
+                    retryable: err instanceof GmailUiError ? err.retryable : true,
                     detail: err instanceof GmailUiError ? err.message :
                         'Could not open Gmail. Close the isolated sign-in window, verify you are signed in, and try again.',
                 });

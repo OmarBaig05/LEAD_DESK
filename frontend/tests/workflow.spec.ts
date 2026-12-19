@@ -249,7 +249,15 @@ test('native Gmail delivery choice registers selected draft and reports Gmail co
     await expect(page.getByLabel('Google app password')).toHaveCount(0)
     await page.getByRole('button', { name: 'Open Gmail sign-in window', exact: true }).click()
     await expect(page.getByText(/Browser session available until/)).toBeVisible()
+    await page.getByLabel(/Send date and time/).fill('2000-01-01T12:00')
     await page.getByLabel(/I approve sending these exact emails/).check()
+    await expect(page.getByText(/Choose a future send date and time/)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Schedule 1 email in Gmail' })).toBeDisabled()
+    const future = new Date(Date.now() + 3600_000)
+    const futureLocal = new Date(future.getTime() - future.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+    await page.getByLabel(/Send date and time/).fill(futureLocal)
+    await page.getByLabel(/I approve sending these exact emails/).check()
+    await expect(page.getByRole('button', { name: 'Schedule 1 email in Gmail' })).toBeEnabled()
     await page.getByRole('button', { name: 'Schedule 1 email in Gmail' }).click()
     await expect(page.getByRole('heading', { name: 'Gmail registration progress' })).toBeVisible()
     await expect(page.getByText('1 of 1 emails confirmed in Gmail Scheduled.')).toBeVisible()
@@ -257,4 +265,129 @@ test('native Gmail delivery choice registers selected draft and reports Gmail co
     expect(submitted.drafts[0].to).toEqual(['recipient@example.com'])
     expect(submitted.appPassword).toBeUndefined()
     await expect(page.getByRole('link', { name: 'Open Gmail Scheduled' })).toHaveAttribute('href', /#scheduled$/)
+})
+
+test('retry stopped native registrations keeps confirmed and uncertain entries untouched', async ({ page }) => {
+    const due = Date.now() / 1000 + 3600
+    const batch = 'retry-fixture-native-batch'
+    let retryRequest: any = null
+    const items = [
+        { id: 'confirmed', status: 'gmail-scheduled', subject: 'Already scheduled' },
+        { id: 'uncertain', status: 'gmail-uncertain', subject: 'Check Gmail' },
+        { id: 'stopped', status: 'gmail-failed', subject: 'Stopped registration' },
+    ].map(item => ({
+        ...item, batch, due, dataset_name: 'Retry fixture', sender: 'sender@example.com',
+        account: 'sender@example.com', detail: '', to: ['recipient@example.com'], cc: [], bcc: [],
+    }))
+    await page.route('**/api/mail/queue', route => route.fulfill({ json: items }))
+    await page.route('**/api/mail/native/queue/*/retry', async route => {
+        retryRequest = route.request().postDataJSON()
+        items[2].status = 'gmail-retrying'
+        items[2].detail = 'Retrying in 5s (attempt 2/3).'
+        await route.fulfill({ json: { count: 1, batch } })
+    })
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Scheduled emails', exact: true }).click()
+    await page.getByText('Retry fixture · 3 emails', { exact: true }).click()
+    await expect(page.getByText(/Retry 1 stopped registration/)).toBeVisible()
+    page.on('dialog', dialog => dialog.accept())
+    await page.getByRole('button', { name: 'Retry stopped registrations', exact: true }).click()
+    await expect(page.getByText(/Retrying in 5s/)).toBeVisible()
+    expect(retryRequest.confirm).toBe(true)
+    expect(new Date(retryRequest.due).getTime()).toBeGreaterThan(Date.now())
+    await expect(page.getByText('Already scheduled', { exact: true })).toBeVisible()
+    await expect(page.getByText('Check Gmail', { exact: true })).toBeVisible()
+})
+
+test('the open dataset automatically displays a newly confirmed Contacted checkbox', async ({ page, request }) => {
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Import', exact: true }).click()
+    await page.locator('input[type=file]').setInputFiles({
+        name: 'contact-sync-fixture.csv', mimeType: 'text/csv', buffer: Buffer.from('Company,Gmail\nFirst,hello@example.com\nSecond,other@example.com'),
+    })
+    await page.getByRole('button', { name: 'Import selected sheets' }).click()
+    await expect(page.getByRole('heading', { name: 'contact-sync-fixture' })).toBeVisible()
+    const datasets = await (await request.get('/api/datasets')).json()
+    const entry = datasets.find((d: any) => d.name === 'contact-sync-fixture')
+    const d = await (await request.get('/api/datasets/' + entry.id)).json()
+    const first = page.getByRole('checkbox', { name: 'Contacted row ' + d.rows[0].id, exact: true })
+    const second = page.getByRole('checkbox', { name: 'Contacted row ' + d.rows[1].id, exact: true })
+    await expect(first).not.toBeChecked()
+    await expect(second).not.toBeChecked()
+    d.rows[0].tracking.contacted = true
+    const saved = await request.put('/api/datasets/' + entry.id, { data: d, headers: { 'X-LeadDesk': 'local' } })
+    expect(saved.ok()).toBe(true)
+    await expect(first).toBeChecked({ timeout: 8000 })
+    await expect(second).not.toBeChecked()
+})
+
+test('matching queued emails are identified and resolved without resending them', async ({ page }) => {
+    const due = Date.now() / 1000 + 3600
+    const matches = [
+        { id: 'existing-scheduled', subject: 'Existing scheduled', to: ['first@example.com'], status: 'gmail-scheduled' },
+        { id: 'existing-uncertain', subject: 'Existing uncertain', to: ['second@example.com'], status: 'gmail-uncertain' },
+    ].map(item => ({
+        ...item, batch: 'existing-match-batch', dataset_name: 'Previous import', due,
+        account: 'sender@example.com', sender: 'sender@example.com', detail: '', cc: [], bcc: [],
+    }))
+    let submitted: any = null
+    let resolved: any = null
+    await page.route('**/api/mail/native/session', route => route.fulfill({
+        json: { active: true, expiresAt: Date.now() / 1000 + 86400, loginOpen: false, busy: false },
+    }))
+    await page.route('**/api/mail/conflicts', route => {
+        const request = route.request().postDataJSON()
+        const conflicts = request.drafts.flatMap((draft: any, index: number) => {
+            const found = matches.filter(item => item.subject === draft.subject)
+            return found.length ? [{ index, matches: found, duplicateOf: null }] : []
+        })
+        return route.fulfill({ json: { conflicts } })
+    })
+    await page.route('**/api/mail/queue/items/*/resolve', async route => {
+        resolved = route.request().postDataJSON()
+        matches[1].status = 'gmail-scheduled'
+        await route.fulfill({ json: matches[1] })
+    })
+    await page.route('**/api/mail/native/schedule', async route => {
+        submitted = route.request().postDataJSON()
+        await route.fulfill({ json: { batch: 'new-conflict-test-batch', count: submitted.drafts.length } })
+    })
+    await page.route('**/api/mail/queue', route => route.fulfill({ json: submitted ? [{
+        id: 'new-confirmed', batch: 'new-conflict-test-batch', dataset_name: 'Conflict fixture',
+        status: 'gmail-scheduled', due, account: 'sender@example.com', sender: 'sender@example.com',
+        detail: 'Gmail confirmed Schedule send.', to: ['third@example.com'], cc: [], bcc: [], subject: 'New draft',
+    }] : [] }))
+
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Import', exact: true }).click()
+    const makeLink = (recipient: string, subject: string) => 'https://mail.google.com/mail/?view=cm&to=' +
+        encodeURIComponent(recipient) + '&su=' + encodeURIComponent(subject) + '&body=Body'
+    const csv = 'Company,Gmail\nFirst,' + makeLink('first@example.com', 'Existing scheduled') +
+        '\nSecond,' + makeLink('second@example.com', 'Existing uncertain') +
+        '\nThird,' + makeLink('third@example.com', 'New draft')
+    await page.locator('input[type=file]').setInputFiles({ name: 'Conflict fixture.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) })
+    await page.getByRole('button', { name: 'Import selected sheets' }).click()
+    await expect(page.getByRole('heading', { name: 'Conflict fixture' })).toBeVisible()
+    await page.getByLabel('Select current page').check()
+    await page.getByRole('button', { name: 'Open Links' }).click()
+    await page.getByLabel('Link type').selectOption('gmail')
+    await page.getByRole('button', { name: 'Schedule emails', exact: true }).click()
+    await page.getByLabel('Gmail sign-in address').fill('sender@example.com')
+    const conflictPanel = page.getByRole('region', { name: 'Matching queued emails' })
+    await expect(conflictPanel.getByText('2 matching emails', { exact: true })).toBeVisible()
+    await expect(conflictPanel.getByText('first@example.com', { exact: true })).toBeVisible()
+    await expect(conflictPanel.getByText('Existing uncertain', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Schedule 3 emails in Gmail' })).toBeDisabled()
+
+    page.on('dialog', dialog => dialog.accept())
+    await conflictPanel.getByRole('button', { name: 'Confirm scheduled in Gmail', exact: true }).click()
+    expect(resolved).toEqual({ action: 'confirm-gmail-scheduled', expectedStatus: 'gmail-uncertain', confirm: true })
+    await expect(conflictPanel.getByText('1 matching email', { exact: true })).toBeVisible()
+    await conflictPanel.getByRole('button', { name: 'Remove from this batch', exact: true }).click()
+    await expect(conflictPanel).toHaveCount(0)
+    await expect(page.getByText('2 removed from this batch')).toBeVisible()
+    await page.getByLabel(/I approve sending these exact emails/).check()
+    await page.getByRole('button', { name: 'Schedule 1 email in Gmail' }).click()
+    await expect(page.getByText('1 of 1 emails confirmed in Gmail Scheduled.')).toBeVisible()
+    expect(submitted.drafts.map((draft: any) => draft.to[0])).toEqual(['third@example.com'])
 })

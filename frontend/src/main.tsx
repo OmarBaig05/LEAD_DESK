@@ -95,6 +95,33 @@ function App() {
             fail(e);
         } });
     } }, 650); return () => clearTimeout(prefsTimer.current); }, [search, filters, sorting, density, d?.id]);
+    // Registration and delivery workers update tracking outside the current view.
+    useEffect(() => {
+        const id = d?.id;
+        if (!id) return;
+        let active = true;
+        let checking = false;
+        async function syncRevision() {
+            if (checking || !active) return;
+            checking = true;
+            try {
+                const { revision } = await api('/datasets/' + id + '/revision');
+                const current = dRef.current;
+                if (!active || !current || current.id !== id || revision <= current.revision) return;
+                queue.current = queue.current.catch(() => {}).then(async () => {
+                    const before = dRef.current;
+                    if (!active || !before || before.id !== id || revision <= before.revision) return;
+                    const next: D = await api('/datasets/' + id);
+                    const latest = dRef.current;
+                    if (active && latest && latest.id === id && next.revision > latest.revision) install(next);
+                });
+                await queue.current;
+            } catch { /* A later check retries temporary connection or dataset changes. */ }
+            finally { checking = false; }
+        }
+        const timer = window.setInterval(syncRevision, 2500);
+        return () => { active = false; window.clearInterval(timer); };
+    }, [d?.id]);
     const allCols = useMemo(() => [...(d?.columns || []), ...statusFields.map(([id, name, type]) => ({ id: '@' + id, name, type, override: '', width: 155, hidden: false, pinned: false, originalName: name }))], [d?.columns]);
     const filtered = useMemo(() => (d?.rows || []).filter(r => (!search || [...Object.values(r.cells), ...Object.values(r.tracking), ...Object.values(r.links).flat().map(l => l.url)].some(v => str(v).toLowerCase().includes(search.toLowerCase()))) && filters.every(f => matches(r, f))), [d, search, filters]);
     const visibleIds = useMemo(() => new Set(filtered.map(r => r.id)), [filtered]), chosen = [...selected].filter(id => includeHidden || visibleIds.has(id)), hiddenCount = [...selected].filter(id => !visibleIds.has(id)).length;

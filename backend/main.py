@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 from .data_service import *
 from .operations import *
-from .mail_scheduler import CredentialStore, MailQueue, draft_message, parse_due, ensure_background_task, address
+from .mail_scheduler import CredentialStore, MailQueue, draft_message, parse_due, ensure_background_task, address, MailConflictError, queue_entry
 from .gmail_native import GmailSession, NATIVE_LOCK, register_batch
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('LEADDESK_DATA', str(ROOT / 'data')))
@@ -33,6 +33,7 @@ def resume_mail_delivery():
 async def lifespan(app):
     try:
         MailQueue(DATA).recover_native()
+        reconcile_native_contacts()
     except (OSError, ValueError, sqlite3.Error):
         pass
     threading.Thread(target=resume_mail_delivery, daemon=True).start()
@@ -86,6 +87,8 @@ async def local_only(request: Request, call_next):
             return JSONResponse({'detail': 'Local application request required'}, 403)
     try:
         return await call_next(request)
+    except MailConflictError as e:
+        return JSONResponse({'detail': str(e), 'conflicts': e.conflicts}, 409)
     except (ValueError, KeyError, UnicodeError, csv.Error, sqlite3.Error) as e:
         return JSONResponse({'detail': str(e)}, 400)
 
@@ -106,6 +109,15 @@ def list_datasets():
             d = json.loads(data)
             result.append({**{k: d[k] for k in ['id', 'name', 'filename', 'sheet', 'folder', 'archived', 'columns', 'imported']}, 'count': len(d['rows'])})
         return result
+
+@app.get('/api/datasets/{id}/revision')
+def dataset_revision(id: str):
+    with connect() as c:
+        result = c.execute("SELECT json_extract(data, '$.revision') FROM datasets WHERE id=?", (id,)).fetchone()
+    if result is None:
+        raise HTTPException(404, 'Dataset not found')
+    return {'revision': result[0]}
+
 
 @app.get('/api/datasets/{id}')
 def fetch(id: str):
@@ -331,7 +343,7 @@ def check_mail_row(item):
         tracking = row['tracking']
         if item['exclude_contacted'] and (tracking['contacted'] or
                 str(tracking.get('status', '')).casefold() == 'contacted'):
-            if not MailQueue(DATA).sent_in_batch(item):
+            if not MailQueue(DATA).contacted_in_batch(item):
                 return 'This row was marked contacted after scheduling.'
     return ''
 
@@ -354,6 +366,38 @@ def mark_mail_sent(item):
                 if exc.status_code != 409:
                     raise
     raise ValueError('Could not update tracking after sending.')
+
+
+def mark_mail_registered(item):
+    """Check the row once Gmail confirms registration of its scheduled email."""
+    for _ in range(3):
+        with LOCK:
+            dataset, row = mail_row(item)
+            if row is None or row['tracking']['contacted']:
+                return False
+            row['tracking']['contacted'] = True
+            try:
+                save(dataset, dataset['revision'], False)
+                return True
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+    raise ValueError('Could not update the Contacted checkbox.')
+
+
+def reconcile_native_contacts():
+    queue = MailQueue(DATA)
+    if not queue.path.exists():
+        return 0
+    changed = 0
+    for item in queue.unsynced_native_contacts():
+        try:
+            changed += int(mark_mail_registered(item))
+            queue.mark_native_contact_synced(item['id'])
+        except (OSError, ValueError, sqlite3.Error, HTTPException):
+            # Keep unrecorded confirmations eligible for reconciliation later.
+            continue
+    return changed
 
 
 @app.get('/api/mail/credentials')
@@ -384,6 +428,24 @@ def preview_mail(q: dict):
             plan['counts']['invalid'] += 1
             plan['counts']['valid'] -= 1
     return {'drafts': drafts, 'counts': plan['counts']}
+
+
+@app.post('/api/mail/conflicts')
+def mail_conflicts(q: dict):
+    return {'conflicts': MailQueue(DATA).conflicts(q['drafts'], q['sender'])}
+
+
+def reviewed_mail_drafts(q):
+    reviewed = q.get('drafts')
+    if not isinstance(reviewed, list) or not reviewed:
+        raise ValueError('Choose at least one reviewed Gmail draft.')
+    # The user may remove individual drafts. Only an ordered subset of the
+    # current verified source selection can be scheduled.
+    remaining = iter(preview_mail(q)['drafts'])
+    for draft in reviewed:
+        if not any(current == draft for current in remaining):
+            raise ValueError('The selected Gmail drafts changed. Preview the messages again.')
+    return reviewed
 
 
 @app.post('/api/mail/schedule')
@@ -431,21 +493,61 @@ def native_schedule(q: dict):
         profile = GmailSession(DATA).require()
         with LOCK:
             dataset = get(q['dataset'])
-            plan = preview_mail(q)
-            if plan['drafts'] != q.get('drafts'):
-                raise ValueError('The Gmail drafts changed. Review them again.')
-            result = MailQueue(DATA).schedule(
-                dataset, account, sender, due, plan['drafts'], q['requestId'],
+            queue = MailQueue(DATA)
+            if queue.has_batch(q['requestId']):
+                # A prior successful registration can change the row's Contacted
+                # checkbox. Validate duplicate requests against the approved snapshot.
+                reviewed = q.get('drafts')
+            else:
+                reviewed = reviewed_mail_drafts(q)
+            result = queue.schedule(
+                dataset, account, sender, due, reviewed, q['requestId'],
                 bool(q.get('excludeContacted', True)), native=True,
             )
         if not MailQueue(DATA).native_pending(result['batch']):
             NATIVE_LOCK.release()
             return result
         thread = threading.Thread(
-            target=register_batch, args=(DATA, result['batch'], profile, account, sender, q['due'], timezone, check_mail_row),
+            target=register_batch, args=(DATA, result['batch'], profile, account, sender, q['due'], timezone, check_mail_row, mark_mail_registered),
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            MailQueue(DATA).native_stop(result['batch'], 'Could not start the Gmail registration worker. Retry again.')
+            raise ValueError('Could not start the Gmail registration worker. Retry again.') from None
+        return result
+    except Exception:
+        NATIVE_LOCK.release()
+        raise
+
+
+@app.post('/api/mail/native/queue/{batch}/retry')
+def native_retry(batch: str, q: dict):
+    if q.get('confirm') is not True:
+        raise ValueError('Confirm retrying the stopped registrations at the selected time.')
+    due = parse_due(q['due'])
+    timezone = q.get('timezone')
+    if not isinstance(timezone, str) or not timezone or len(timezone) > 100:
+        raise ValueError('Choose a valid local time zone.')
+    if not NATIVE_LOCK.acquire(blocking=False):
+        raise ValueError('Another Gmail batch is being registered. Wait for it to finish.')
+    try:
+        profile = GmailSession(DATA).require()
+        result = MailQueue(DATA).native_retry_failed(batch, due)
+        if not result['count']:
+            NATIVE_LOCK.release()
+            return result
+        thread = threading.Thread(
+            target=register_batch,
+            args=(DATA, batch, profile, result['account'], result['sender'], q['due'], timezone, check_mail_row, mark_mail_registered),
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            MailQueue(DATA).native_stop(batch, 'Could not start the Gmail registration worker. Retry again.')
+            raise ValueError('Could not start the Gmail registration worker. Retry again.') from None
         return result
     except Exception:
         NATIVE_LOCK.release()
@@ -455,6 +557,24 @@ def native_schedule(q: dict):
 @app.get('/api/mail/queue')
 def list_mail():
     return MailQueue(DATA).list()
+
+
+@app.post('/api/mail/queue/items/{item_id}/resolve')
+def resolve_mail_item(item_id: str, q: dict):
+    if q.get('confirm') is not True:
+        raise ValueError('Confirm the queue action before applying it.')
+    queue = MailQueue(DATA)
+    item = queue.resolve(item_id, q['expectedStatus'], q['action'])
+    if item['status'] in ('gmail-scheduled', 'gmail-sent'):
+        try:
+            mark_mail_registered(item)
+            queue.mark_native_contact_synced(item['id'])
+        except (ValueError, OSError, sqlite3.Error, HTTPException):
+            # Confirmation is durable; the checkbox is reconciled later if needed.
+            pass
+    elif item['status'] == 'sent':
+        mark_mail_sent(item)
+    return queue_entry(item)
 
 
 @app.post('/api/mail/queue/{batch}/cancel')

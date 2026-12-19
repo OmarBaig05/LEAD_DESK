@@ -117,7 +117,7 @@ export function matches(r: R, f: F) {
 }
 export async function api(path: string, method = 'GET', data?: any) { const res = await fetch('/api' + path, { method, headers: { 'X-LeadDesk': 'local', ...(data instanceof FormData ? {} : { 'Content-Type': 'application/json' }) }, body: data === undefined ? undefined : data instanceof FormData ? data : JSON.stringify(data) }); if (!res.ok) {
     const e = await res.json().catch(() => ({ detail: res.statusText }));
-    throw Error(typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail));
+    throw Object.assign(Error(typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail)), { status: res.status, conflicts: e.conflicts });
 } return res.json(); }
 export function Button({ children, onClick, disabled = false, primary = false, title, className = '' }: any) { return <button type="button" title={title} disabled={disabled} onClick={onClick} className={(primary ? 'primary ' : '') + className}>{children}</button>; }
 export function Modal({ title, close, children, wide = false }: any) { return <div className="overlay" onMouseDown={e => e.target === e.currentTarget && close()}><section className={'modal ' + (wide ? 'wide' : '')}><div className="modal-head"><h2>{title}</h2><Button title="Close" onClick={close}><X size={17}/></Button></div><div className="modal-body">{children}</div></section></div>; }

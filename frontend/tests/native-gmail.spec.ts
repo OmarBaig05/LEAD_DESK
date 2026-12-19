@@ -13,19 +13,20 @@ const fixture = `<!doctype html>
 <button type="button" id="bcc-toggle">Bcc</button><div id="bcc" hidden><input aria-label="Bcc recipients"></div>
 <input name="subjectbox" aria-label="Subject">
 <div role="textbox" contenteditable="true" aria-label="Message Body">Default signature</div>
-<button id="immediate-send">Send</button><button aria-label="More send options" id="more">More options</button>
+<button id="immediate-send">Send</button><button aria-label="More send options" id="more">More options</button><button id="discard" aria-label="Discard draft">Discard</button>
 </div>
 <div role="menu" id="menu" hidden><button role="menuitem" id="schedule-menu">Schedule send</button></div>
 <div role="dialog" id="presets" aria-label="Schedule send" hidden><button id="pick">Pick date &amp; time</button></div>
 <div role="dialog" id="picker" aria-label="Pick date &amp; time" hidden>
 <label>Date<input type="date" id="date"></label><label>Time<input type="time" id="time"></label>
-<button id="confirm">Schedule send</button>
+<button id="confirm">Schedule send</button><button id="cancel-picker">Cancel</button>
 </div>
 <div id="toast" role="alert" hidden></div>
 <script>
 const get = id => document.getElementById(id);
 window.registrations = [];
 window.immediateSends = 0;
+window.discards = 0;
 get('compose-button').onclick = () => { get('compose').hidden = false; };
 get('cc-toggle').onclick = () => { get('cc').hidden = false; };
 get('bcc-toggle').onclick = () => { get('bcc').hidden = false; };
@@ -44,6 +45,8 @@ for (const field of ['to','cc','bcc']) {
   }
 }
 get('immediate-send').onclick = () => window.immediateSends++;
+get('cancel-picker').onclick = () => { get('picker').hidden = true; };
+get('discard').onclick = () => { window.discards++; get('compose').hidden = true; };
 get('more').onclick = () => { get('menu').hidden = false; };
 get('schedule-menu').onclick = () => { get('menu').hidden = true; get('presets').hidden = false; };
 get('pick').onclick = () => { get('presets').hidden = true; get('picker').hidden = false; };
@@ -94,4 +97,52 @@ test('native Gmail automation refuses an unexpected signed-in account before com
     expect(result.detail).toContain('different account');
     expect(await page.locator('#compose').isVisible()).toBe(false);
     expect(await page.evaluate(() => (window as any).immediateSends)).toBe(0);
+});
+
+test('native scheduling waits for Gmail-style custom text controls after the preset dialog transition', async ({ page }) => {
+    const delayed = fixture
+        .replace('<label>Date<input type="date" id="date"></label><label>Time<input type="time" id="time"></label>', '<div id="custom-fields"></div>')
+        .replace("get('presets').hidden = true; get('picker').hidden = false;", `
+            setTimeout(() => {
+                get('presets').hidden = true;
+                get('picker').hidden = false;
+                setTimeout(() => {
+                    get('custom-fields').innerHTML = '<input type="text" id="c8" value="Dec 19, 2026"><input type="text" id="c9" value="6:13 PM">';
+                }, 350);
+            }, 300);
+        `)
+        .replace("date: get('date').value, time: get('time').value", "date: get('c8').value, time: get('c9').value");
+    await page.route('https://mail.google.com/**', route => route.fulfill({ contentType: 'text/html', body: delayed }));
+    await page.goto('https://mail.google.com/mail/');
+    const result = await registerDraft(page, {
+        to: ['recipient@example.com'], cc: [], bcc: [], subject: 'Test', body: 'Test',
+    }, {
+        account: 'sender@example.com', sender: 'sender@example.com',
+        due: '2090-08-12T10:05:00.000Z', timezone: 'Asia/Karachi',
+    });
+    expect(result.status).toBe('scheduled');
+    const events = await page.evaluate(() => ({ registered: (window as any).registrations, immediate: (window as any).immediateSends }));
+    expect(events.immediate).toBe(0);
+    expect(events.registered).toHaveLength(1);
+    expect(events.registered[0].date).toBe('Aug 12, 2090');
+    expect(events.registered[0].time.replace(/\s+/g, ' ')).toBe('3:05 PM');
+});
+
+test('a failed date verification discards only the incomplete attempt and remains retryable', async ({ page }) => {
+    const wrongTime = fixture.replace("get('confirm').onclick = () => {", "get('time').oninput = () => { get('time').value = '00:00'; }; get('confirm').onclick = () => {");
+    await page.route('https://mail.google.com/**', route => route.fulfill({ contentType: 'text/html', body: wrongTime }));
+    await page.goto('https://mail.google.com/mail/');
+    const result = await registerDraft(page, {
+        to: ['recipient@example.com'], cc: [], bcc: [], subject: 'Test', body: 'Test',
+    }, {
+        account: 'sender@example.com', sender: 'sender@example.com',
+        due: '2090-08-12T10:05:00.000Z', timezone: 'Asia/Karachi',
+    });
+    expect(result.status).toBe('failed');
+    expect(result.retryable).toBe(true);
+    const events = await page.evaluate(() => ({
+        registered: (window as any).registrations, immediate: (window as any).immediateSends,
+        discards: (window as any).discards,
+    }));
+    expect(events).toEqual({ registered: [], immediate: 0, discards: 1 });
 });

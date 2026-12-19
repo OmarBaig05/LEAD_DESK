@@ -27,6 +27,77 @@ from .data_service import gmail, uid
 CREDENTIAL_LIFETIME = 24 * 60 * 60
 
 
+class MailConflictError(ValueError):
+    def __init__(self, conflicts):
+        self.conflicts = conflicts
+        super().__init__(f'Review {len(conflicts)} matching email(s) before scheduling.')
+
+
+def mail_fingerprint(draft, sender):
+    return hashlib.sha256(json.dumps(
+        [sender.casefold(), draft['to'], draft['cc'], draft['bcc'],
+         draft['subject'], draft['body']], ensure_ascii=False).encode()).hexdigest()
+
+
+def queue_entry(row):
+    entry = {key: row[key] for key in (
+        'id', 'batch', 'dataset_name', 'account', 'sender', 'due', 'status', 'detail', 'updated'
+    )}
+    draft = json.loads(row['draft'])
+    entry.update(subject=draft['subject'], to=draft['to'], cc=draft['cc'], bcc=draft['bcc'])
+    return entry
+
+
+def find_mail_conflicts(db, drafts, sender):
+    conflicts = []
+    seen = {}
+    for index, draft in enumerate(drafts):
+        fingerprint = mail_fingerprint(draft, sender)
+        previous = seen.get(fingerprint)
+        rows = db.execute("""SELECT * FROM mail WHERE fingerprint=? AND (
+            status IN ('scheduled','sending','blocked','unknown','partial','gmail-pending',
+                       'gmail-registering','gmail-retrying','gmail-uncertain')
+            OR (status='gmail-scheduled' AND due>?)) ORDER BY due DESC""",
+            (fingerprint, time.time())).fetchall()
+        if rows or previous is not None:
+            conflicts.append({'index': index, 'matches': [queue_entry(row) for row in rows],
+                              'duplicateOf': previous})
+        seen.setdefault(fingerprint, index)
+    return conflicts
+
+
+# Each resolution is an explicit, status-checked local action. Remote Gmail
+# messages can only be cancelled by the user in Gmail before recording that result.
+MAIL_RESOLUTIONS = {
+    'cancel': {
+        'scheduled': ('cancelled', 'Cancelled by the user before local delivery.'),
+        'blocked': ('cancelled', 'Cancelled by the user before local delivery.'),
+        'gmail-pending': ('gmail-cancelled', 'Cancelled by the user before Gmail registration.'),
+        'gmail-retrying': ('gmail-cancelled', 'Cancelled by the user before Gmail registration.'),
+    },
+    'confirm-gmail-scheduled': {
+        'gmail-uncertain': ('gmail-scheduled', 'The user verified the message in Gmail Scheduled.'),
+    },
+    'confirm-gmail-sent': {
+        'gmail-uncertain': ('gmail-sent', 'The user verified the message in Gmail Sent.'),
+        'gmail-scheduled': ('gmail-sent', 'The user verified the message in Gmail Sent.'),
+    },
+    'confirm-gmail-not-registered': {
+        'gmail-uncertain': ('gmail-failed', 'The user verified this message is neither scheduled nor sent in Gmail.'),
+    },
+    'confirm-gmail-cancelled': {
+        'gmail-scheduled': ('gmail-cancelled', 'The user confirmed cancellation in Gmail.'),
+    },
+    'confirm-local-sent': {
+        'unknown': ('sent', 'The user verified delivery in Gmail Sent.'),
+        'partial': ('sent', 'The user verified that all intended recipients were handled.'),
+    },
+    'confirm-local-not-sent': {
+        'unknown': ('failed', 'The user verified that the message was not sent.'),
+    },
+}
+
+
 class DataBlob(ctypes.Structure):
     _fields_ = [('size', ctypes.c_ulong), ('data', ctypes.POINTER(ctypes.c_ubyte))]
 
@@ -378,6 +449,7 @@ class MailQueue:
                     draft TEXT NOT NULL, fingerprint TEXT NOT NULL, message_id TEXT NOT NULL,
                     exclude_contacted INTEGER NOT NULL, status TEXT NOT NULL,
                     detail TEXT NOT NULL DEFAULT '', updated REAL NOT NULL)""")
+                db.execute('CREATE TABLE IF NOT EXISTS native_contact_sync (mail_id TEXT PRIMARY KEY)')
                 yield db
 
     def schedule(self, dataset, account, sender, due, drafts, request_id, exclude_contacted, native=False):
@@ -407,13 +479,11 @@ class MailQueue:
                 return {'batch': request_id, 'count': len(previous)}
             for draft in drafts:
                 make_message(draft, sender)
-                fingerprint = hashlib.sha256(json.dumps(
-                    [sender.casefold(), draft['to'], draft['cc'], draft['bcc'],
-                     draft['subject'], draft['body']], ensure_ascii=False).encode()).hexdigest()
-                if db.execute('''SELECT 1 FROM mail WHERE fingerprint=? AND (status IN
-                    ('scheduled','sending','blocked','unknown','partial','gmail-pending','gmail-registering','gmail-uncertain')
-                    OR (status='gmail-scheduled' AND due>?))''', (fingerprint, time.time())).fetchone():
-                    raise ValueError('A matching email is already scheduled, blocked, or has an uncertain send result. Review the queue.')
+            conflicts = find_mail_conflicts(db, drafts, sender)
+            if conflicts:
+                raise MailConflictError(conflicts)
+            for draft in drafts:
+                fingerprint = mail_fingerprint(draft, sender)
                 db.execute("""INSERT INTO mail
                     (id,batch,dataset,dataset_name,row_id,account,sender,due,draft,fingerprint,
                      message_id,exclude_contacted,status,updated)
@@ -424,6 +494,33 @@ class MailQueue:
                      'gmail-pending' if native else 'scheduled', time.time()))
         return {'batch': request_id, 'count': len(drafts)}
 
+    def conflicts(self, drafts, sender):
+        sender = address(sender)
+        if not isinstance(drafts, list):
+            raise ValueError('Choose Gmail drafts to check.')
+        with self.connect() as db:
+            return find_mail_conflicts(db, drafts, sender)
+
+    def resolve(self, item_id, expected_status, action):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM mail WHERE id=?', (item_id,)).fetchone()
+            if row is None:
+                raise ValueError('This email no longer exists in the queue.')
+            if row['status'] != expected_status:
+                raise ValueError('This email status changed. Refresh the queue and review it again.')
+            resolution = MAIL_RESOLUTIONS.get(action, {}).get(row['status'])
+            if resolution is None:
+                raise ValueError('This action is unavailable for the current email status.')
+            status, detail = resolution
+            db.execute('UPDATE mail SET status=?, detail=?, updated=? WHERE id=?',
+                       (status, detail, time.time(), item_id))
+            return dict(db.execute('SELECT * FROM mail WHERE id=?', (item_id,)).fetchone())
+
+    def has_batch(self, batch):
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM mail WHERE batch=? LIMIT 1', (batch,)).fetchone() is not None
+
     def has_pending(self):
         if not self.path.exists():
             return False
@@ -433,15 +530,7 @@ class MailQueue:
     def list(self):
         with self.connect() as db:
             rows = db.execute('SELECT * FROM mail ORDER BY due DESC, id').fetchall()
-        result = []
-        for row in rows:
-            entry = {key: row[key] for key in (
-                'id', 'batch', 'dataset_name', 'account', 'sender', 'due', 'status', 'detail', 'updated'
-            )}
-            draft = json.loads(row['draft'])
-            entry.update(subject=draft['subject'], to=draft['to'], cc=draft['cc'], bcc=draft['bcc'])
-            result.append(entry)
-        return result
+        return [queue_entry(row) for row in rows]
 
     def cancel(self, batch):
         with self.connect() as db:
@@ -449,7 +538,7 @@ class MailQueue:
                 WHERE batch=? AND status IN ('scheduled','blocked')""",
                 (time.time(), batch)).rowcount
             count += db.execute("""UPDATE mail SET status='gmail-cancelled', updated=?
-                WHERE batch=? AND status='gmail-pending'""",
+                WHERE batch=? AND status IN ('gmail-pending','gmail-retrying')""",
                 (time.time(), batch)).rowcount
         return {'count': count}
 
@@ -461,17 +550,65 @@ class MailQueue:
     def native_claim(self, item_id):
         with self.connect() as db:
             return db.execute("""UPDATE mail SET status='gmail-registering', updated=?
-                WHERE id=? AND status='gmail-pending'""", (time.time(), item_id)).rowcount == 1
+                WHERE id=? AND status IN ('gmail-pending','gmail-retrying')""", (time.time(), item_id)).rowcount == 1
+
+    def native_retry_wait(self, item_id, detail):
+        with self.connect() as db:
+            return db.execute("""UPDATE mail SET status='gmail-retrying', detail=?, updated=?
+                WHERE id=? AND status='gmail-registering'""",
+                (detail, time.time(), item_id)).rowcount == 1
+
+    def native_retry_failed(self, batch, due):
+        """Requeue only definitively unregistered messages from an approved batch."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM mail WHERE batch=? AND status IN ('gmail-pending','gmail-registering','gmail-retrying')",
+                          (batch,)).fetchone():
+                raise ValueError('This Gmail batch is still active. Wait for registration to finish.')
+            rows = db.execute("SELECT * FROM mail WHERE batch=? AND status='gmail-failed' ORDER BY rowid",
+                              (batch,)).fetchall()
+            if not rows:
+                raise ValueError('There are no stopped Gmail registrations to retry.')
+            account, sender = rows[0]['account'], rows[0]['sender']
+            if any(row['account'] != account or row['sender'] != sender for row in rows):
+                raise ValueError('The failed registrations use different sending identities.')
+            count = 0
+            for row in rows:
+                duplicate = db.execute("""SELECT 1 FROM mail WHERE fingerprint=? AND id<>?
+                    AND status IN ('scheduled','sending','blocked','sent','unknown','partial',
+                    'gmail-pending','gmail-registering','gmail-retrying','gmail-uncertain','gmail-scheduled','gmail-sent')""",
+                    (row['fingerprint'], row['id'])).fetchone()
+                if duplicate:
+                    db.execute("UPDATE mail SET status='gmail-skipped', detail=?, updated=? WHERE id=?",
+                               ('A matching email already has a pending, confirmed, or uncertain registration or delivery.',
+                                time.time(), row['id']))
+                    continue
+                count += db.execute("""UPDATE mail SET status='gmail-pending', due=?, detail='', updated=?
+                    WHERE id=? AND status='gmail-failed'""",
+                    (due, time.time(), row['id'])).rowcount
+            return {'batch': batch, 'count': count, 'account': account, 'sender': sender}
 
     def native_finish(self, item_id, status, detail=''):
         with self.connect() as db:
             db.execute("""UPDATE mail SET status=?, detail=?, updated=?
                 WHERE id=? AND status='gmail-registering'""", (status, detail, time.time(), item_id))
 
+    def unsynced_native_contacts(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("""SELECT mail.* FROM mail
+                LEFT JOIN native_contact_sync ON native_contact_sync.mail_id=mail.id
+                WHERE mail.status IN ('gmail-scheduled','gmail-sent') AND native_contact_sync.mail_id IS NULL
+                ORDER BY mail.updated""")]
+
+    def mark_native_contact_synced(self, item_id):
+        with self.connect() as db:
+            db.execute("""INSERT OR IGNORE INTO native_contact_sync(mail_id)
+                SELECT id FROM mail WHERE id=? AND status IN ('gmail-scheduled','gmail-sent')""", (item_id,))
+
     def native_stop(self, batch, detail):
         with self.connect() as db:
             db.execute("""UPDATE mail SET status='gmail-failed', detail=?, updated=?
-                WHERE batch=? AND status='gmail-pending'""", (detail, time.time(), batch))
+                WHERE batch=? AND status IN ('gmail-pending','gmail-retrying')""", (detail, time.time(), batch))
 
     def recover_native(self):
         if not self.path.exists():
@@ -481,7 +618,7 @@ class MailQueue:
                 WHERE status='gmail-registering'""",
                 ('Registration was interrupted. Check Gmail Scheduled before retrying.', time.time()))
             db.execute("""UPDATE mail SET status='gmail-failed', detail=?, updated=?
-                WHERE status='gmail-pending'""",
+                WHERE status IN ('gmail-pending','gmail-retrying')""",
                 ('Registration stopped before this message was submitted.', time.time()))
 
     def reschedule(self, batch, due):
@@ -504,9 +641,9 @@ class MailQueue:
             db.execute("UPDATE mail SET status='sending', updated=? WHERE id=?", (time.time(), row['id']))
             return dict(row)
 
-    def sent_in_batch(self, item):
+    def contacted_in_batch(self, item):
         with self.connect() as db:
-            return db.execute("SELECT 1 FROM mail WHERE batch=? AND row_id=? AND status='sent'",
+            return db.execute("SELECT 1 FROM mail WHERE batch=? AND row_id=? AND status IN ('sent','gmail-scheduled','gmail-sent')",
                               (item['batch'], item['row_id'])).fetchone() is not None
 
     def finish(self, item, status, detail=''):

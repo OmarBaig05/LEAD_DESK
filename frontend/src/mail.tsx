@@ -11,6 +11,7 @@ type Draft = {
     body: string;
 };
 type MailPreview = { drafts: Draft[]; counts: Record<string, number> };
+type NativeSession = { active: boolean; expiresAt: number | null; busy: boolean; loginOpen: boolean };
 type QueueItem = {
     id: string;
     batch: string;
@@ -35,6 +36,22 @@ function dateLabel(seconds: number) {
 }
 
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const nativeActive = (status: string) => status === 'gmail-pending' || status === 'gmail-registering';
+
+function statusLabel(status: string) {
+    return ({
+        'gmail-pending': 'Waiting for Gmail',
+        'gmail-registering': 'Registering in Gmail',
+        'gmail-scheduled': 'Scheduled in Gmail',
+        'gmail-uncertain': 'Check Gmail Scheduled',
+        'gmail-failed': 'Registration stopped',
+        'gmail-cancelled': 'Registration cancelled',
+    } as Record<string, string>)[status] || status;
+}
+
+function gmailScheduled(account: string) {
+    return 'https://mail.google.com/mail/?authuser=' + encodeURIComponent(account) + '#scheduled';
+}
 
 function useCredentials() {
     const [credentials, setCredentials] = useState<Credential[]>([]);
@@ -105,6 +122,10 @@ export function ScheduleMailDialog({ payload, defaultAccount, defaultSender, bac
     notify: (message: string) => void;
 }) {
     const { credentials, setCredentials, error, setError } = useCredentials();
+    const [mode, setMode] = useState<'native' | 'local'>('native');
+    const [nativeSession, setNativeSession] = useState<NativeSession | null>(null);
+    const [nativeBatch, setNativeBatch] = useState('');
+    const [nativeItems, setNativeItems] = useState<QueueItem[]>([]);
     const [account, setAccount] = useState(defaultAccount);
     const [sender, setSender] = useState(defaultSender);
     const [due, setDue] = useState(localDateTime);
@@ -124,22 +145,37 @@ export function ScheduleMailDialog({ payload, defaultAccount, defaultSender, bac
         return () => { current = false; };
     }, [payloadKey]);
 
+    useEffect(() => {
+        if (mode !== 'native') return;
+        const refresh = () => api('/mail/native/session').then(setNativeSession).catch((err: Error) => setError(err.message));
+        refresh();
+        const timer = window.setInterval(refresh, 2_000);
+        return () => window.clearInterval(timer);
+    }, [mode]);
+
+    useEffect(() => {
+        if (!nativeBatch) return;
+        const refresh = () => api('/mail/queue')
+            .then((items: QueueItem[]) => setNativeItems(items.filter(item => item.batch === nativeBatch)))
+            .catch((err: Error) => setError(err.message));
+        refresh();
+        const timer = window.setInterval(refresh, 1_000);
+        return () => window.clearInterval(timer);
+    }, [nativeBatch]);
+
     const connected = credentials.find(c => c.account.toLowerCase() === account.trim().toLowerCase() && c.expiresAt * 1000 > Date.now());
     const selectedTime = new Date(due).getTime();
     const from = sender.trim() || account.trim();
-    const canSchedule = !!preview?.drafts.length && !!connected && !!from && selectedTime > Date.now() && confirmed;
+    const nativeReady = nativeSession?.active && !nativeSession.loginOpen && !nativeSession.busy &&
+        !!account.trim() && (preview?.drafts.length || 0) <= 100;
+    const canSchedule = !!preview?.drafts.length && (mode === 'native' ? nativeReady : !!connected) &&
+        !!from && selectedTime > Date.now() && confirmed;
 
-    async function schedule() {
+    async function openNativeLogin() {
         setBusy(true);
         setError('');
         try {
-            const result = await api('/mail/schedule', 'POST', {
-                ...payload, drafts: preview?.drafts, account: account.trim(), sender: from,
-                due: new Date(due).toISOString(), requestId, confirm: true,
-            });
-            const count = result.count + (result.count === 1 ? ' email scheduled' : ' emails scheduled');
-            notify(count + (result.deliveryMode === 'background-worker' ? ' ? Background worker active' : ''));
-            close();
+            setNativeSession(await api('/mail/native/session', 'POST', {}));
         } catch (err) {
             setError((err as Error).message);
         } finally {
@@ -147,10 +183,69 @@ export function ScheduleMailDialog({ payload, defaultAccount, defaultSender, bac
         }
     }
 
+    async function schedule() {
+        setBusy(true);
+        setError('');
+        try {
+            const result = await api(mode === 'native' ? '/mail/native/schedule' : '/mail/schedule', 'POST', {
+                ...payload, drafts: preview?.drafts, account: account.trim(), sender: from,
+                due: new Date(due).toISOString(), timezone, requestId, confirm: true,
+            });
+            if (mode === 'native') {
+                setNativeBatch(result.batch);
+            } else {
+                const count = result.count + (result.count === 1 ? ' email scheduled' : ' emails scheduled');
+                notify(count + (result.deliveryMode === 'background-worker' ? ' ? Background worker active' : ''));
+                close();
+            }
+        } catch (err) {
+            setError((err as Error).message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    if (nativeBatch) {
+        const running = !nativeItems.length || nativeItems.some(item => nativeActive(item.status));
+        const registered = nativeItems.filter(item => item.status === 'gmail-scheduled').length;
+        return <Modal title="Gmail registration progress" close={close} wide>
+            <p>{registered} of {preview?.drafts.length || nativeItems.length} emails confirmed in Gmail Scheduled.</p>
+            <progress value={nativeItems.filter(item => !nativeActive(item.status)).length} max={preview?.drafts.length || 1}/>
+            {running && <p className="muted">Keep LeadDesk running until registration finishes. The dedicated Gmail browser will open automatically.</p>}
+            <div className="preview-scroll tall"><table><thead><tr><th>Recipient</th><th>Subject</th><th>Gmail status</th></tr></thead>
+                <tbody>{nativeItems.map(item => <tr key={item.id}><td>{item.to.join(', ')}</td><td title={item.subject}>{item.subject}</td><td title={item.detail}>{statusLabel(item.status)}{item.detail ? ' - ' + item.detail : ''}</td></tr>)}</tbody>
+            </table></div>
+            {error && <p className="warning" role="alert">{error}</p>}
+            <div className="actions">
+                {running && <Button onClick={async () => {
+                    try { await api('/mail/queue/' + nativeBatch + '/cancel', 'POST', {}); }
+                    catch (err) { setError((err as Error).message); }
+                }}>Cancel remaining registrations</Button>}
+                <a className="button" href={gmailScheduled(account)} target="_blank" rel="noreferrer">Open Gmail Scheduled</a>
+                <Button primary onClick={close}>{running ? 'Close progress' : 'Done'}</Button>
+            </div>
+        </Modal>;
+    }
+
     return <Modal title="Schedule selected Gmail emails" close={close} wide>
         <div className="mail-layout">
             <div>
-                <AccountConnection account={account} setAccount={value => { setAccount(value); setConfirmed(false); }} credentials={credentials} onChange={setCredentials} onError={setError}/>
+                <label className="field">Delivery method
+                    <select value={mode} onChange={e => { setMode(e.target.value as 'native' | 'local'); setConfirmed(false); setError(''); }}>
+                        <option value="native">Gmail Scheduled folder</option>
+                        <option value="local">LeadDesk local scheduler</option>
+                    </select>
+                </label>
+                {mode === 'local' ? <AccountConnection account={account} setAccount={value => { setAccount(value); setConfirmed(false); }} credentials={credentials} onChange={setCredentials} onError={setError}/> :
+                    <section className="mail-connection">
+                        <label className="field">Gmail sign-in address
+                            <input type="email" autoComplete="off" value={account} onChange={e => { setAccount(e.target.value); setConfirmed(false); }} placeholder="you@example.com"/>
+                        </label>
+                        <Button disabled={busy || nativeSession?.busy} onClick={openNativeLogin}>{nativeSession?.active ? 'Open Gmail sign-in window again' : 'Open Gmail sign-in window'}</Button>
+                        <p className="muted">Sign into the isolated Chrome window with this Gmail account, then close that window. LeadDesk will reopen it to register the reviewed emails.</p>
+                        {nativeSession?.loginOpen && <p className="warning">Finish signing in and close the Gmail sign-in window.</p>}
+                        {nativeSession?.active && !nativeSession.loginOpen && <p className="mail-connected">Browser session available until {dateLabel(nativeSession.expiresAt!)}</p>}
+                    </section>}
                 <label className="field">Send from address
                     <input type="email" value={sender} placeholder={account || 'Gmail sign-in address'} onChange={e => { setSender(e.target.value); setConfirmed(false); }}/>
                 </label>
@@ -158,9 +253,11 @@ export function ScheduleMailDialog({ payload, defaultAccount, defaultSender, bac
                 <label className="field">Send date and time ({timezone})
                     <input type="datetime-local" value={due} min={localDateTime(new Date())} onChange={e => { setDue(e.target.value); setConfirmed(false); }}/>
                 </label>
-                <p className="muted">The background mail worker delivers while LeadDesk is closed and your computer is running, online, and signed in. Missed sends are processed when the worker becomes available.</p>
-                {!!connected && selectedTime >= connected.expiresAt * 1000 &&
+                {mode === 'native' ? <p className="muted">Gmail handles delivery after registration, even when your computer is switched off. Keep LeadDesk and Chrome running until the registration progress finishes.</p> :
+                    <p className="muted">The background mail worker delivers while LeadDesk is closed and your computer is running, online, and signed in. Missed sends are processed when the worker becomes available.</p>}
+                {mode === 'local' && !!connected && selectedTime >= connected.expiresAt * 1000 &&
                     <p className="warning">This time is after your connection expires. Renew the account before the send time or the batch will be blocked.</p>}
+                {mode === 'native' && (preview?.drafts.length || 0) > 100 && <p className="warning">Gmail permits up to 100 scheduled messages at a time. Select a smaller batch.</p>}
             </div>
             <div>
                 <h3>Review {preview?.drafts.length ?? 0} emails</h3>
@@ -180,7 +277,7 @@ export function ScheduleMailDialog({ payload, defaultAccount, defaultSender, bac
         <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)}/> I approve sending these exact emails from {from || 'the selected sender'} at the selected time.</label>
         <div className="actions">
             <Button disabled={busy} onClick={back}>Back to links</Button>
-            <Button primary disabled={busy || !canSchedule} onClick={schedule}>{busy ? 'Scheduling...' : 'Schedule ' + (preview?.drafts.length ?? 0) + (preview?.drafts.length === 1 ? ' email' : ' emails')}</Button>
+            <Button primary disabled={busy || !canSchedule} onClick={schedule}>{busy ? 'Scheduling...' : 'Schedule ' + (preview?.drafts.length ?? 0) + (preview?.drafts.length === 1 ? ' email' : ' emails') + (mode === 'native' ? ' in Gmail' : '')}</Button>
         </div>
     </Modal>;
 }
@@ -204,7 +301,7 @@ export function ScheduledMailDialog({ close, defaultAccount }: { close: () => vo
     }
 
     async function cancel(batch: string) {
-        if (!confirm('Cancel all unsent scheduled and blocked emails in this batch?')) return;
+        if (!confirm('Cancel the remaining local or unregistered emails in this batch?')) return;
         try {
             await api('/mail/queue/' + batch + '/cancel', 'POST', {});
             refresh();
@@ -224,7 +321,7 @@ export function ScheduledMailDialog({ close, defaultAccount }: { close: () => vo
         <details className="mail-draft"><summary>Sending accounts</summary>
             <AccountConnection account={account} setAccount={setAccount} credentials={credentials} onChange={setCredentials} onError={setError}/>
         </details>
-        <p className="muted">Queued messages are stored locally. Background delivery continues while you are signed in, including when LeadDesk is closed. If Task Scheduler is unavailable, reopen LeadDesk after a Windows restart. Reconnect expired accounts before the scheduled time.</p>
+        <p className="muted">Local batches use background delivery while you are signed in. Gmail entries record successful registration in Gmail Scheduled; review delivery and manage those messages in Gmail. Reconnect expired local sending accounts before the scheduled time.</p>
         {error && <p className="warning" role="alert">{error}</p>}
         {!items.length && <p>No scheduled emails yet.</p>}
         {[...batches].map(([batch, messages]) => {
@@ -240,7 +337,8 @@ export function ScheduledMailDialog({ close, defaultAccount }: { close: () => vo
                     <tbody>{messages.map(item => <tr key={item.id}><td>{dateLabel(item.due)}</td><td title={[...item.to, ...item.cc, ...item.bcc].join(', ')}>{item.to.join(', ')}</td><td title={item.subject}>{item.subject}</td><td title={item.detail}>{item.status}{item.detail ? ' — ' + item.detail : ''}</td></tr>)}</tbody>
                 </table></div>
                 <div className="actions">
-                    {(counts.scheduled || counts.blocked) && <Button onClick={() => cancel(batch)}>Cancel unsent</Button>}
+                    {(counts.scheduled || counts.blocked || counts['gmail-pending']) && <Button onClick={() => cancel(batch)}>Cancel remaining</Button>}
+                    {messages.some(item => item.status.startsWith('gmail-')) && <a className="button" href={gmailScheduled(messages[0].account)} target="_blank" rel="noreferrer">Manage in Gmail Scheduled</a>}
                     {!!counts.blocked && <><label>New date and time<input type="datetime-local" min={localDateTime(new Date())} value={dates[batch] || ''} onChange={e => setDates({ ...dates, [batch]: e.target.value })}/></label><Button disabled={!dates[batch] || !credentials.some(c => c.account.toLowerCase() === messages[0].account.toLowerCase())} onClick={() => reschedule(batch)}>Reschedule blocked</Button></>}
                 </div>
             </details>;

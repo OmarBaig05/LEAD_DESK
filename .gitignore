@@ -19,6 +19,7 @@
 !/frontend/tsconfig.json
 !/frontend/vite.config.ts
 !/frontend/playwright.config.ts
+!/frontend/native-gmail.mjs
 !/frontend/tailwind.config.js
 !/frontend/postcss.config.js
 !/frontend/src/

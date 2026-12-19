@@ -26,6 +26,20 @@ From the project directory, run `python -m uvicorn backend.main:app --host 127.0
 
 ## Schedule Gmail emails
 
+For delivery even when your computer is off, select **Gmail Scheduled folder** as the delivery method.
+
+1. Filter and select the desired rows. Open **Open Links**, choose the Gmail link type, and select **Schedule emails**.
+2. Enter the Gmail sign-in address, then open the isolated Gmail sign-in window. Sign in to that account in Google Chrome, ensure the Gmail interface is in English, and close the sign-in window. LeadDesk uses that local Chrome profile for up to 24 hours.
+3. Enter the From address (the account or an already verified Gmail alias), select the date and time in your local time zone, and review and confirm the exact messages.
+4. Keep LeadDesk running until the registration progress reports **Scheduled in Gmail**. Gmail handles delivery afterwards, and registered messages appear in its Scheduled folder. Cancel or change registered messages inside Gmail.
+
+Gmail permits up to 100 scheduled messages at a time. LeadDesk uses Chrome's web interface, so a changed or unavailable Gmail control stops registration for review. The isolated Chrome profile stays under ignored local data; LeadDesk replaces expired profiles when starting a fresh session. Native registration does not mark a row contacted, because Gmail has not yet delivered the message.
+
+### Local background delivery
+
+Choose **LeadDesk local scheduler** for app-password SMTP delivery.
+
+
 1. Enable 2-Step Verification on your Google account and create a Google app password at https://myaccount.google.com/apppasswords.
 2. Filter your dataset and select the rows to email. Open **Open Links**, choose the Gmail link type, and select **Schedule emails**.
 3. Connect the Gmail sign-in address with your app password. Enter the From address (the Gmail account or a verified Gmail Send mail as alias), review the recipients, subjects and bodies, and choose the send date and time in your local time zone.

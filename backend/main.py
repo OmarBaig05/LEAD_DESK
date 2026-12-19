@@ -12,7 +12,8 @@ from fastapi.responses import JSONResponse, Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 from .data_service import *
 from .operations import *
-from .mail_scheduler import CredentialStore, MailQueue, draft_message, parse_due, ensure_background_task
+from .mail_scheduler import CredentialStore, MailQueue, draft_message, parse_due, ensure_background_task, address
+from .gmail_native import GmailSession, NATIVE_LOCK, register_batch
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('LEADDESK_DATA', str(ROOT / 'data')))
 DATA.mkdir(parents=True, exist_ok=True)
@@ -30,6 +31,10 @@ def resume_mail_delivery():
 
 @asynccontextmanager
 async def lifespan(app):
+    try:
+        MailQueue(DATA).recover_native()
+    except (OSError, ValueError, sqlite3.Error):
+        pass
     threading.Thread(target=resume_mail_delivery, daemon=True).start()
     yield
 
@@ -397,6 +402,54 @@ def schedule_mail(q: dict):
             q['requestId'], bool(q.get('excludeContacted', True)),
         )
         return {**result, 'deliveryMode': delivery_mode}
+
+
+@app.get('/api/mail/native/session')
+def native_session():
+    return GmailSession(DATA).status()
+
+
+@app.post('/api/mail/native/session')
+def native_login():
+    return GmailSession(DATA).open_login()
+
+
+@app.post('/api/mail/native/schedule')
+def native_schedule(q: dict):
+    if q.get('confirm') is not True:
+        raise ValueError('Confirm the reviewed Gmail messages before scheduling.')
+    due = parse_due(q['due'])
+    account = address(q['account'])
+    sender = address(q['sender'])
+    timezone = q.get('timezone')
+    if not isinstance(timezone, str) or not timezone or len(timezone) > 100:
+        raise ValueError('Choose a valid local time zone.')
+    # Reserve the dedicated browser for one registration batch at a time.
+    if not NATIVE_LOCK.acquire(blocking=False):
+        raise ValueError('Another Gmail batch is being registered. Wait for it to finish.')
+    try:
+        profile = GmailSession(DATA).require()
+        with LOCK:
+            dataset = get(q['dataset'])
+            plan = preview_mail(q)
+            if plan['drafts'] != q.get('drafts'):
+                raise ValueError('The Gmail drafts changed. Review them again.')
+            result = MailQueue(DATA).schedule(
+                dataset, account, sender, due, plan['drafts'], q['requestId'],
+                bool(q.get('excludeContacted', True)), native=True,
+            )
+        if not MailQueue(DATA).native_pending(result['batch']):
+            NATIVE_LOCK.release()
+            return result
+        thread = threading.Thread(
+            target=register_batch, args=(DATA, result['batch'], profile, account, sender, q['due'], timezone, check_mail_row),
+            daemon=True,
+        )
+        thread.start()
+        return result
+    except Exception:
+        NATIVE_LOCK.release()
+        raise
 
 
 @app.get('/api/mail/queue')

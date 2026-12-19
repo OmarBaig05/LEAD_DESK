@@ -194,6 +194,7 @@ test('reviews and schedules Gmail drafts for selected rows', async ({ page }) =>
     await page.getByLabel('Link type').selectOption('gmail')
     await page.getByRole('button', { name: 'Schedule emails', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Schedule selected Gmail emails' })).toBeVisible()
+    await page.getByLabel('Delivery method').selectOption('local')
     await expect(page.getByText('recipient@example.com', { exact: true })).toBeVisible()
     await expect(page.getByText('excluded@example.com', { exact: true })).toHaveCount(0)
     await page.getByLabel('Gmail sign-in address').fill('sender@example.com')
@@ -209,4 +210,51 @@ test('reviews and schedules Gmail drafts for selected rows', async ({ page }) =>
     expect(scheduled.drafts[0].to).toEqual(['recipient@example.com'])
     await page.getByRole('button', { name: 'Scheduled emails', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Scheduled emails' })).toBeVisible()
+})
+
+test('native Gmail delivery choice registers selected draft and reports Gmail confirmation', async ({ page }) => {
+    let submitted: any = null
+    let sessionOpened = false
+    await page.route('**/api/mail/native/session', async route => {
+        if (route.request().method() === 'POST') sessionOpened = true
+        await route.fulfill({ json: { active: sessionOpened, expiresAt: sessionOpened ? Date.now() / 1000 + 86400 : null, loginOpen: false, busy: false } })
+    })
+    await page.route('**/api/mail/native/schedule', async route => {
+        submitted = route.request().postDataJSON()
+        await route.fulfill({ json: { batch: submitted.requestId, count: submitted.drafts.length } })
+    })
+    await page.route('**/api/mail/queue', async route => {
+        await route.fulfill({ json: submitted ? [{
+            id: 'native-item-1', batch: submitted.requestId, dataset_name: 'native-schedule',
+            account: submitted.account, sender: submitted.sender, due: Date.parse(submitted.due) / 1000,
+            status: 'gmail-scheduled', detail: 'Gmail confirmed Schedule send.',
+            to: submitted.drafts[0].to, cc: [], bcc: [], subject: submitted.drafts[0].subject,
+        }] : [] })
+    })
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Import', exact: true }).click()
+    const url = 'https://mail.google.com/mail/?view=cm&to=recipient%40example.com&su=Native%20subject&body=Registered%20message'
+    await page.locator('input[type=file]').setInputFiles({
+        name: 'native-schedule.csv', mimeType: 'text/csv', buffer: Buffer.from('Company,Gmail\nSelected,' + url),
+    })
+    await page.getByRole('button', { name: 'Import selected sheets' }).click()
+    await expect(page.getByRole('heading', { name: 'native-schedule' })).toBeVisible()
+    await page.locator('td[data-check]').first().click()
+    await page.getByRole('button', { name: 'Open Links' }).click()
+    await page.getByLabel('Link type').selectOption('gmail')
+    await page.getByRole('button', { name: 'Schedule emails', exact: true }).click()
+    await expect(page.getByLabel('Delivery method')).toHaveValue('native')
+    await page.getByLabel('Gmail sign-in address').fill('sender@example.com')
+    await page.getByLabel('Send from address').fill('alias@example.com')
+    await expect(page.getByLabel('Google app password')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Open Gmail sign-in window', exact: true }).click()
+    await expect(page.getByText(/Browser session available until/)).toBeVisible()
+    await page.getByLabel(/I approve sending these exact emails/).check()
+    await page.getByRole('button', { name: 'Schedule 1 email in Gmail' }).click()
+    await expect(page.getByRole('heading', { name: 'Gmail registration progress' })).toBeVisible()
+    await expect(page.getByText('1 of 1 emails confirmed in Gmail Scheduled.')).toBeVisible()
+    expect(submitted.sender).toBe('alias@example.com')
+    expect(submitted.drafts[0].to).toEqual(['recipient@example.com'])
+    expect(submitted.appPassword).toBeUndefined()
+    await expect(page.getByRole('link', { name: 'Open Gmail Scheduled' })).toHaveAttribute('href', /#scheduled$/)
 })

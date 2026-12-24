@@ -49,6 +49,34 @@ def test_gmail():
     assert classify('test@example.com')=='email'
     assert classify('javascript:alert(1)')=='malformed'
 
+
+def test_gmail_links_with_literal_apostrophes(tmp_path, monkeypatch):
+    from backend import main
+    monkeypatch.setattr(main, 'DB', tmp_path / 'test.sqlite3')
+    message = "Here's the full message.\n\nI'll follow up next week."
+    url = generate('test@example.com', "Let's talk", message).replace('%27', "'")
+    d = ds(['Outreach'], [[url]])
+    col = d['columns'][0]['id']
+    r = d['rows'][0]
+    assert r['links'][col] == [{'url': url, 'kind': 'gmail'}]
+    assert gmail(r['links'][col][0]['url'])['body'] == message
+
+    # Simulate metadata saved by the previous CSV importer.
+    truncated = [{'url': u, 'kind': classify(u)} for u in URL.findall(url)]
+    r['links'][col] = truncated
+    r['originalLinks'][col] = truncated
+    main.save(d)
+    restored = main.get(d['id'])['rows'][0]
+    assert restored['links'][col] == restored['originalLinks'][col] == links(url)
+    plan = main.link_plan({'dataset': d['id'], 'rows': [r['id']], 'column': col, 'kind': 'gmail'})
+    assert plan['links'][0]['url'] == url
+    assert gmail(plan['links'][0]['url'])['body'] == message
+
+    # An explicitly edited link must be preserved.
+    d['rows'][0]['links'][col] = links(generate('test@example.com', 'Edited', 'New message'))
+    main.save(d, d['revision'])
+    assert main.get(d['id'])['rows'][0]['links'][col] == d['rows'][0]['links'][col]
+
 def test_merge_preserves_application_and_status():
     url=generate('test@example.com','Hello','Message')
     t=ds(['Company','Contact'],[['A','https://mail.google.com/mail/?view=cm'],['B','https://example.com'],['C',url],['D',''],['E',''],['E','']])

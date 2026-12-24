@@ -56,7 +56,9 @@ export const newCol = (name: string): Col => ({ id: uuid(), name, originalName: 
 export const newRow = (): R => ({ id: uuid(), cells: {}, links: {}, original: {}, originalLinks: {}, tracking: { status: 'Not contacted', contacted: false, lastContacted: '', followUp: '', notes: '', lastOpened: '' } });
 export const value = (r: R, id: string) => id.startsWith('@') ? r.tracking[id.slice(1)] : r.cells[id];
 export function extract(v: any, name = ''): LinkData[] {
-    const s = str(v).trim(), urls = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) ? [s] : s.match(/(?:https?:\/\/|mailto:|javascript:|file:)[^\s<>"']+/gi) || [];
+    const s = str(v).trim();
+    const wholeGmail = /^https?:\/\/mail\.google\.com\/[^\s<>"]+$/i.test(s);
+    const urls = wholeGmail || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) ? [s] : s.match(/(?:https?:\/\/|mailto:|javascript:|file:)[^\s<>"']+/gi) || [];
     return [...new Set(urls)].map(url => { let kind = 'malformed'; try {
         if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(url))
             kind = 'email';

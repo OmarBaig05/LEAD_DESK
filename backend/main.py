@@ -57,7 +57,7 @@ def get(id, conn=None):
     result = conn.execute('SELECT data FROM datasets WHERE id=?', (id,)).fetchone()
     if not result:
         raise HTTPException(404, 'Dataset not found')
-    return json.loads(result[0])
+    return restore_gmail_links(json.loads(result[0]))
 
 def save(d, expected=None, history=True):
     with LOCK, connect() as c:
@@ -162,7 +162,7 @@ def undo(id: str):
         h = c.execute('SELECT id,previous FROM history WHERE dataset=? ORDER BY id DESC LIMIT 1', (id,)).fetchone()
         if not h:
             raise ValueError('Nothing to undo')
-        d = json.loads(h[1])
+        d = restore_gmail_links(json.loads(h[1]))
         d['revision'] = current['revision'] + 1
         d['preferences'] = current['preferences']
         c.execute('UPDATE datasets SET data=? WHERE id=?', (json.dumps(d, ensure_ascii=False), id))

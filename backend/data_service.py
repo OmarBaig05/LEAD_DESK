@@ -11,6 +11,7 @@ from openpyxl.styles import Font, PatternFill, Alignment
 STATUSES = ['Not contacted', 'Draft opened', 'Contacted', 'Follow-up needed', 'Replied', 'Interested', 'Not interested', 'Applied', 'Closed']
 EMAIL = re.compile('^[^\\s@,;]+@[^\\s@,;]+\\.[^\\s@,;]+$')
 URL = re.compile('(?:https?://|mailto:|javascript:|file:)[^\\s<>"\\\']+', re.I)
+GMAIL_CELL_URL = re.compile(r'https?://mail\.google\.com/[^\s<>"]+', re.I)
 LITERAL_TARGET = re.compile('^=HYPERLINK\\s*\\(\\s*"((?:[^"]|"")*)"\\s*(?:[,;]|\\))', re.I)
 FORMULA = re.compile('^=HYPERLINK\\s*\\(\\s*"((?:[^"]|"")*)"\\s*[,;]\\s*"((?:[^"]|"")*)"\\s*\\)$', re.I)
 
@@ -101,6 +102,8 @@ def links(value, native=None, column=''):
     found = []
     if native:
         found.append(native)
+    elif GMAIL_CELL_URL.fullmatch(label.strip()):
+        found.append(label.strip())
     elif EMAIL.fullmatch(label):
         found.append(label)
     else:
@@ -108,6 +111,23 @@ def links(value, native=None, column=''):
     if not native and (not found):
         found.extend(re.findall('(?<![\\w@])[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}(?![\\w@])', label))
     return [dict(url=u, kind=classify(u, label, column)) for u in dict.fromkeys(found)]
+
+
+def restore_gmail_links(d):
+    """Recover cached links truncated by the old apostrophe-delimited extractor."""
+    for r in d['rows']:
+        for cells_key, links_key in (('cells', 'links'), ('original', 'originalLinks')):
+            metadata = r.get(links_key, {})
+            for col, value in r.get(cells_key, {}).items():
+                if not isinstance(value, str) or "'" not in value or not GMAIL_CELL_URL.fullmatch(value.strip()):
+                    continue
+                full = value.strip()
+                if not gmail(full)['valid']:
+                    continue
+                old = [dict(url=u, kind=classify(u)) for u in dict.fromkeys(URL.findall(value))]
+                if metadata.get(col) == old:
+                    metadata[col] = links(full)
+    return d
 
 def usable(link):
     u = link['url']
